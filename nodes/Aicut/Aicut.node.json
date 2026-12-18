@@ -1,0 +1,12 @@
+{
+	"node": "n8n-nodes-aicut.aicut",
+	"nodeVersion": "1.0",
+	"codexVersion": "1.0",
+	"categories": ["Marketing & Content", "Miscellaneous"],
+	"resources": {
+		"credentialDocumentation": [
+			{ "url": "https://github.com/aicut-pro/n8n-nodes-aicut#credentials" }
+		],
+		"primaryDocumentation": [{ "url": "https://github.com/aicut-pro/n8n-nodes-aicut#readme" }]
+	}
+}
