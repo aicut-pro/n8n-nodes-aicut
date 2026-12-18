@@ -106,6 +106,7 @@ export const descriptionProperties: INodeProperties[] = [
 		displayName: 'Max Tokens',
 		name: 'maxTokens',
 		type: 'number',
+		typeOptions: { minValue: 0 },
 		required: true,
 		displayOptions: show(MEDIA, ['generate']),
 		default: 50,
@@ -128,7 +129,7 @@ export const descriptionProperties: INodeProperties[] = [
 		displayOptions: show(MEDIA, ['generate', 'estimate']),
 		default: '{}',
 		description:
-			'Other fields of the model, as published by List Models (for example aspect_ratio, resolution, duration). Model, Prompt and Max Tokens above win over the same keys here.',
+			'Other fields of the model, as published by List Models (for example aspect_ratio, resolution, duration; for speech models also voice, see GET /v1/voices). The Prompt field is sent as text to audio models that take text, not prompt. count and prompts are not supported. Model, Prompt and Max Tokens above win over the same keys here.',
 	},
 	{
 		displayName: 'Options',

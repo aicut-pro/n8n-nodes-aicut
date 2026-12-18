@@ -19,16 +19,23 @@ export async function waitForJob(
 	jobId: string,
 	read: () => Promise<PolledJob>,
 	sleep: (ms: number) => Promise<void>,
+	isTransient: (error: unknown) => boolean = () => false,
 	intervalMs = POLL_INTERVAL_MS,
 	capMs = POLL_CAP_MS,
 ): Promise<PolledJob> {
 	let waited = 0;
-	let job = await read();
-	while (job.status === 'queued' || job.status === 'processing') {
+	let job: PolledJob | undefined;
+	for (;;) {
+		try {
+			job = await read();
+		} catch (error) {
+			// A 429, 5xx or network blip must not abandon a job that is still being paid for.
+			// eslint-disable-next-line @n8n/community-nodes/require-node-api-error -- already a NodeOperationError from aicutRequest, wrapped with the job id by the caller
+			if (!isTransient(error)) throw error;
+		}
+		if (job && job.status !== 'queued' && job.status !== 'processing') return job;
 		if (waited >= capMs) throw new WaitTimeoutError(jobId);
 		await sleep(intervalMs);
 		waited += intervalMs;
-		job = await read();
 	}
-	return job;
 }

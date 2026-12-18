@@ -1,4 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('n8n-workflow', async (original) => ({
+	...(await original<typeof import('n8n-workflow')>()),
+	sleep: async () => {},
+}));
 import type { IExecuteFunctions } from 'n8n-workflow';
 import { Aicut } from '../nodes/Aicut/Aicut.node';
 
@@ -39,7 +44,7 @@ function makeContext(setup: Setup) {
 			position: [0, 0],
 			parameters: {},
 		}),
-		getExecuteData: () => ({ runIndex: setup.runIndex ?? 0 }),
+		getWorkflowDataProxy: () => ({ $runIndex: setup.runIndex ?? 0 }),
 		getInstanceId: () => 'inst',
 		getWorkflow: () => ({ id: 'wf' }),
 		getExecutionId: () => 'ex1',
@@ -67,6 +72,7 @@ const generate = {
 	additionalFields: '{"aspect_ratio":"1:1","max_tokens":9999,"estimate_only":true}',
 };
 
+export const makeCtx = makeContext;
 const run = (ctx: IExecuteFunctions) => new Aicut().execute.call(ctx);
 
 describe('Aicut node', () => {
@@ -158,5 +164,167 @@ describe('Aicut node', () => {
 		const [out] = await run(ctx);
 		expect(sent[0].url).toBe('https://api.aicut.pro/v1/me');
 		expect(out[0].json).toEqual({ balance: 12, tier: 'paid' });
+	});
+});
+
+describe('review fixes', () => {
+	const models = (parameters: string[]) => ({
+		statusCode: 200,
+		body: { models: [{ id: 'm1', parameters: parameters.map((name) => ({ name })) }] },
+	});
+	const audioRespond = (parameters: string[]) => (s: Sent) =>
+		s.url.endsWith('/v1/models')
+			? models(parameters)
+			: { statusCode: 200, body: { id: 'a1', status: 'queued' } };
+	const audio = {
+		...generate,
+		resource: 'audio',
+		additionalFields: '{"voice":"v1","prompt":"stray","text":"stray"}',
+	};
+
+	it('audio sends the Prompt field as text when the model has no prompt parameter', async () => {
+		const { ctx, sent } = makeContext({
+			items: 1,
+			params: audio,
+			respond: audioRespond(['text', 'voice']),
+		});
+		await run(ctx);
+		const post = sent.find((x) => x.method === 'POST')!;
+		expect(post.url).toBe('https://api.aicut.pro/v1/audio');
+		expect(post.body).toMatchObject({ text: 'a cat', voice: 'v1', model: 'm1' });
+		expect(post.body).not.toHaveProperty('prompt');
+	});
+
+	it('audio sends prompt when the model publishes prompt', async () => {
+		const { ctx, sent } = makeContext({
+			items: 1,
+			params: audio,
+			respond: audioRespond(['prompt', 'duration']),
+		});
+		await run(ctx);
+		const post = sent.find((x) => x.method === 'POST')!;
+		expect(post.body).toMatchObject({ prompt: 'a cat' });
+		expect(post.body).not.toHaveProperty('text');
+	});
+
+	it('audio estimate uses the same field rule', async () => {
+		const { ctx, sent } = makeContext({
+			items: 1,
+			params: { ...audio, operation: 'estimate' },
+			respond: audioRespond(['text']),
+		});
+		await run(ctx);
+		expect(sent.find((x) => x.method === 'POST')!.body).toMatchObject({
+			text: 'a cat',
+			estimate_only: true,
+		});
+	});
+
+	it('image and video always send prompt and never look the model up', async () => {
+		const { ctx, sent } = makeContext({ items: 1, params: generate });
+		await run(ctx);
+		expect(sent.filter((x) => x.url.endsWith('/v1/models'))).toHaveLength(0);
+		expect(sent[0].body).toHaveProperty('prompt', 'a cat');
+	});
+
+	const postKey = async (params: Record<string, unknown>) => {
+		const { ctx, sent } = makeContext({ items: 1, params });
+		await run(ctx);
+		return sent.find((x) => x.method === 'POST')!.headers!['Idempotency-Key'];
+	};
+
+	it('a changed prompt or field changes the key; field order does not', async () => {
+		const a = await postKey(generate);
+		expect(await postKey(generate)).toBe(a);
+		expect(await postKey({ ...generate, prompt: 'a dog' })).not.toBe(a);
+		expect(await postKey({ ...generate, maxTokens: 40 })).not.toBe(a);
+		const f1 = await postKey({ ...generate, additionalFields: '{"a":1,"b":2}' });
+		const f2 = await postKey({ ...generate, additionalFields: '{"b":2,"a":1}' });
+		expect(f1).toBe(f2);
+		expect(await postKey({ ...generate, additionalFields: '{"a":1,"b":3}' })).not.toBe(f1);
+	});
+
+	it('an override key gets the item index appended', async () => {
+		const { ctx, sent } = makeContext({
+			items: 2,
+			params: { ...generate, 'options.idempotencyKey': 'mine' },
+		});
+		await run(ctx);
+		const keys = sent.filter((x) => x.method === 'POST').map((x) => x.headers!['Idempotency-Key']);
+		expect(keys).toEqual(['mine:0', 'mine:1']);
+	});
+
+	it('refuses prompts and count with a clear message and sends nothing', async () => {
+		for (const field of ['{"count":2}', '{"prompts":["a"]}']) {
+			const { ctx, sent } = makeContext({
+				items: 1,
+				params: { ...generate, additionalFields: field },
+			});
+			await expect(run(ctx)).rejects.toThrow(/not supported: one item makes one job/);
+			expect(sent).toHaveLength(0);
+		}
+	});
+
+	it('does not follow redirects', async () => {
+		const { ctx, sent } = makeContext({
+			items: 1,
+			params: { resource: 'account', operation: 'balance' },
+		});
+		await run(ctx);
+		expect((sent[0] as unknown as { disableFollowRedirect: boolean }).disableFollowRedirect).toBe(
+			true,
+		);
+	});
+
+	it('a redirect answer is an error, not a result', async () => {
+		const { ctx } = makeContext({
+			items: 1,
+			params: { resource: 'account', operation: 'balance' },
+			respond: () => ({ statusCode: 302, body: '' }),
+		});
+		await expect(run(ctx)).rejects.toThrow(/302/);
+	});
+
+	it('the credential only works for the aicut node and its tool variant', async () => {
+		const { AicutApi } = await import('../credentials/AicutApi.credentials');
+		const credential = new AicutApi();
+		expect(credential.restrictToSupportedNodes).toBe(true);
+		expect(credential.supportedNodes).toEqual([
+			'n8n-nodes-aicut.aicut',
+			'n8n-nodes-aicut.aicutTool',
+		]);
+	});
+
+	it('wait survives transient poll failures and keeps polling', async () => {
+		let polls = 0;
+		const { ctx } = makeContext({
+			items: 1,
+			params: { ...generate, waitForCompletion: true },
+			respond: (s) => {
+				if (s.method === 'POST') return { statusCode: 200, body: { id: 'j9', status: 'queued' } };
+				polls++;
+				if (polls === 1) return { statusCode: 503, body: { code: 'unavailable', message: 'busy' } };
+				if (polls === 2)
+					return { statusCode: 429, body: { code: 'rate_limited', message: 'slow down' } };
+				return { statusCode: 200, body: { id: 'j9', status: 'succeeded', url: 'https://x' } };
+			},
+		});
+		const [out] = await run(ctx);
+		expect(out[0].json).toMatchObject({ id: 'j9', status: 'succeeded' });
+		expect(polls).toBe(3);
+	});
+
+	it('a permanent poll error stops the wait and names the job id in error and item', async () => {
+		const respond = (s: Sent) =>
+			s.method === 'POST'
+				? { statusCode: 200, body: { id: 'j7', status: 'queued' } }
+				: { statusCode: 404, body: { code: 'not_found', message: 'Job not found.' } };
+		const params = { ...generate, waitForCompletion: true };
+		const failing = makeContext({ items: 1, params, respond });
+		await expect(run(failing.ctx)).rejects.toThrow(/j7/);
+		const soft = makeContext({ items: 1, params, respond, continueOnFail: true });
+		const [out] = await run(soft.ctx);
+		expect(out[0].json).toMatchObject({ job_id: 'j7' });
+		expect(String((out[0].json as { error: string }).error)).toContain('j7');
 	});
 });

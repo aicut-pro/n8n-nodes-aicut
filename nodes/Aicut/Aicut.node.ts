@@ -11,9 +11,9 @@ import {
 	type INodeType,
 	type INodeTypeDescription,
 } from 'n8n-workflow';
-import { aicutRequest } from './lib/client';
+import { aicutRequest, isTransient } from './lib/client';
 import { assertWithinCeiling, parseAdditionalFields, redact } from './lib/guards';
-import { buildIdempotencyKey } from './lib/idempotency';
+import { buildIdempotencyKey, canonicalHash, overrideKey } from './lib/idempotency';
 import { waitForJob, type PolledJob } from './lib/poll';
 import { descriptionProperties } from './description';
 
@@ -33,7 +33,13 @@ interface Job extends PolledJob {
 }
 
 async function finish(node: INode, read: () => Promise<Job>, id: string): Promise<Job> {
-	const job = (await waitForJob(id, read, sleep)) as Job;
+	let job: Job;
+	try {
+		job = (await waitForJob(id, read, sleep, isTransient)) as Job;
+	} catch (error) {
+		const message = error instanceof Error ? error.message : 'wait failed';
+		throw new NodeOperationError(node, message.includes(id) ? message : `${message} (job ${id})`);
+	}
 	if (job.status === 'failed') {
 		throw new NodeOperationError(
 			node,
@@ -41,6 +47,17 @@ async function finish(node: INode, read: () => Promise<Job>, id: string): Promis
 		);
 	}
 	return job;
+}
+
+/** Audio models take their text as `text` unless the model publishes a `prompt` parameter. */
+async function audioTextField(ctx: IExecuteFunctions, model: string): Promise<'prompt' | 'text'> {
+	const page = await aicutRequest<{ models: { parameters?: { name: string }[] }[] }>(ctx, {
+		method: 'GET',
+		path: '/v1/models',
+		qs: { model, type: 'audio' },
+	});
+	const names = page.models[0]?.parameters?.map((parameter) => parameter.name) ?? [];
+	return names.includes('prompt') ? 'prompt' : 'text';
 }
 
 export class Aicut implements INodeType {
@@ -78,9 +95,9 @@ export class Aicut implements INodeType {
 		const items = this.getInputData();
 		const out: INodeExecutionData[] = [];
 		const node = this.getNode();
-		const runIndex = this.getExecuteData().runIndex ?? 0;
 
 		for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
+			let jobId: string | undefined;
 			try {
 				const resource = this.getNodeParameter('resource', itemIndex) as string;
 				const operation = this.getNodeParameter('operation', itemIndex) as string;
@@ -103,19 +120,23 @@ export class Aicut implements INodeType {
 				} else {
 					const base = MEDIA_PATHS[resource];
 					if (operation === 'get' || operation === 'wait') {
-						const id = encodeURIComponent(this.getNodeParameter('jobId', itemIndex) as string);
+						const rawId = this.getNodeParameter('jobId', itemIndex) as string;
+						jobId = rawId;
+						const id = encodeURIComponent(rawId);
 						const read = () => aicutRequest<Job>(this, { method: 'GET', path: `${base}/${id}` });
 						const job = operation === 'wait' ? await finish(node, read, id) : await read();
 						result = job as unknown as IDataObject;
 					} else {
-						const body: IDataObject = {
-							...parseAdditionalFields(
-								node,
-								this.getNodeParameter('additionalFields', itemIndex, '{}'),
-							),
-							model: this.getNodeParameter('model', itemIndex) as string,
-							prompt: this.getNodeParameter('prompt', itemIndex) as string,
-						};
+						const model = this.getNodeParameter('model', itemIndex) as string;
+						const textField = resource === 'audio' ? await audioTextField(this, model) : 'prompt';
+						const body = parseAdditionalFields(
+							node,
+							this.getNodeParameter('additionalFields', itemIndex, '{}'),
+						);
+						delete body.prompt;
+						delete body.text;
+						body.model = model;
+						body[textField] = this.getNodeParameter('prompt', itemIndex) as string;
 						if (operation === 'estimate') {
 							delete body.max_tokens;
 							body.estimate_only = true;
@@ -135,22 +156,24 @@ export class Aicut implements INodeType {
 								itemIndex,
 								'',
 							) as string;
-							const idempotencyKey =
-								override ||
-								buildIdempotencyKey({
-									instanceId: this.getInstanceId(),
-									workflowId: this.getWorkflow().id ?? '',
-									executionId: this.getExecutionId(),
-									nodeId: node.id,
-									runIndex,
-									itemIndex,
-								});
+							const idempotencyKey = override
+								? overrideKey(override, itemIndex)
+								: buildIdempotencyKey({
+										instanceId: this.getInstanceId(),
+										workflowId: this.getWorkflow().id ?? '',
+										executionId: this.getExecutionId(),
+										nodeId: node.id,
+										runIndex: this.getWorkflowDataProxy(itemIndex).$runIndex,
+										itemIndex,
+										bodyHash: canonicalHash(body),
+									});
 							const created = await aicutRequest<Job>(this, {
 								method: 'POST',
 								path: base,
 								body,
 								idempotencyKey,
 							});
+							jobId = created.id;
 							const wait = this.getNodeParameter('waitForCompletion', itemIndex, true) as boolean;
 							result = (wait
 								? await finish(
@@ -166,7 +189,10 @@ export class Aicut implements INodeType {
 			} catch (error) {
 				const message = redact(error instanceof Error ? error.message : 'aicut request failed');
 				if (this.continueOnFail()) {
-					out.push({ json: { error: message }, pairedItem: { item: itemIndex } });
+					out.push({
+						json: { error: message, ...(jobId && { job_id: jobId }) },
+						pairedItem: { item: itemIndex },
+					});
 					continue;
 				}
 				throw new NodeOperationError(node, message, { itemIndex });

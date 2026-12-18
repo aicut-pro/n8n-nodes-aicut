@@ -1,4 +1,4 @@
-import { NodeOperationError, type INode } from 'n8n-workflow';
+import { NodeOperationError, type IDataObject, type INode } from 'n8n-workflow';
 
 /** Everything an error or an output item may say stays free of key material. */
 const KEY_PATTERN = /ak_live_[A-Za-z0-9]+/g;
@@ -31,7 +31,9 @@ export function assertWithinCeiling(node: INode, maxTokens: number, ceiling: num
 }
 
 /** Parses "Additional Fields (JSON)"; must be an object, never an array or scalar. */
-export function parseAdditionalFields(node: INode, raw: unknown): Record<string, unknown> {
+const UNSUPPORTED_FIELDS = ['prompts', 'count'];
+
+export function parseAdditionalFields(node: INode, raw: unknown): IDataObject {
 	if (raw === undefined || raw === null || raw === '') return {};
 	let value: unknown = raw;
 	if (typeof raw === 'string') {
@@ -44,7 +46,15 @@ export function parseAdditionalFields(node: INode, raw: unknown): Record<string,
 	if (typeof value !== 'object' || value === null || Array.isArray(value)) {
 		throw new NodeOperationError(node, 'Additional Fields (JSON) must be a JSON object.');
 	}
-	return value as Record<string, unknown>;
+	for (const field of UNSUPPORTED_FIELDS) {
+		if (field in value) {
+			throw new NodeOperationError(
+				node,
+				`"${field}" is not supported: one item makes one job. Use more input items instead.`,
+			);
+		}
+	}
+	return value as IDataObject;
 }
 
 export interface ApiErrorBody {

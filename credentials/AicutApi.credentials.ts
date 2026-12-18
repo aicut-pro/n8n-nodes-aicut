@@ -14,6 +14,12 @@ export class AicutApi implements ICredentialType {
 
 	documentationUrl = 'https://github.com/aicut-pro/n8n-nodes-aicut#credentials';
 
+	// The key may only be decrypted for this node (and its tool variant): the HTTP Request node,
+	// and an AI Agent calling it as a tool, cannot send it to another host.
+	supportedNodes = ['n8n-nodes-aicut.aicut', 'n8n-nodes-aicut.aicutTool'];
+
+	restrictToSupportedNodes = true as const;
+
 	properties: INodeProperties[] = [
 		{
 			displayName: 'API Key',
